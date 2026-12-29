@@ -93,8 +93,7 @@ def _images(lattice: np.ndarray, reach: float) -> np.ndarray:
 def _field(frac, lattice, radii, shape):
     from scipy.spatial import cKDTree
 
-    axes = [np.arange(n) / n for n in shape]
-    points = np.stack(np.meshgrid(*axes, indexing="ij"), -1).reshape(-1, 3) @ lattice
+    points = (np.indices(shape).reshape(3, -1).T / shape) @ lattice
     reach = 0.5 * np.linalg.norm(lattice, axis=1).sum() + radii.max()
     images = _images(lattice, reach)
     d = np.full(len(points), np.inf)
@@ -102,7 +101,7 @@ def _field(frac, lattice, radii, shape):
     for r in np.unique(radii):
         members = np.flatnonzero(radii == r)
         tiled = ((frac[members] % 1)[None] + images[:, None]).reshape(-1, 3) @ lattice
-        dist, k = cKDTree(tiled).query(points, workers=-1)
+        dist, k = cKDTree(tiled).query(points, workers=1 if len(points) < 4096 else -1)
         dist -= r
         better = dist < d
         d[better] = dist[better]
@@ -110,25 +109,27 @@ def _field(frac, lattice, radii, shape):
     return d.reshape(shape), nearest.reshape(shape)
 
 
-def _label(mask: np.ndarray):
+def _label(mask: np.ndarray, *, dimensions_only=False):
     from scipy import ndimage
 
     labels, n = ndimage.label(mask)
     if not n:
-        return np.full(mask.shape, -1), []
+        return (None if dimensions_only else np.full(mask.shape, -1)), []
     edges = []
     for axis in range(3):
         hi, lo = np.take(labels, -1, axis=axis), np.take(labels, 0, axis=axis)
         both = (hi > 0) & (lo > 0)
         image = np.eye(3, dtype=int)[axis]
-        for p, q in np.unique(np.stack([hi[both], lo[both]], 1), axis=0):
-            edges.append((int(p) - 1, int(q) - 1, image))
+        # Lexicographic seam order with a scalar key for each pair of labels.
+        for key in np.unique(hi[both].astype(np.int64) * (n + 1) + lo[both]):
+            p, q = divmod(int(key), n + 1)
+            edges.append((p - 1, q - 1, image))
     component, _, dims = _components(n, edges)
-    return np.where(labels > 0, component[labels - 1], -1), dims
+    return (None if dimensions_only else np.concatenate(([-1], component))[labels]), dims
 
 
 def _percolates(d: np.ndarray, t: float) -> bool:
-    _, dims = _label(d >= t)
+    _, dims = _label(d >= t, dimensions_only=True)
     return any(dims)
 
 
@@ -137,10 +138,10 @@ def _occupiable(d, centers, lattice, probe):
 
     shape = d.shape
     occupied = centers.copy()
-    if not centers.any():
+    candidate = (d > 0) & ~centers
+    if not centers.any() or not candidate.any():
         return occupied
-    grid = np.stack(np.meshgrid(*(np.arange(n) / n for n in shape), indexing="ij"), -1)
-    source = grid[centers]
+    source = np.argwhere(centers) / shape
     volume = abs(np.linalg.det(lattice))
     margin = np.array(
         [
@@ -148,14 +149,20 @@ def _occupiable(d, centers, lattice, probe):
             for i in range(3)
         ]
     )
-    tiled = []
-    for shift in product((-1, 0, 1), repeat=3):
-        moved = source + shift
-        inside = ((moved > -margin) & (moved < 1 + margin)).all(axis=1)
-        tiled.append(moved[inside])
+    # Each face test depends only on the corresponding coordinate and image shift.
+    faces = [
+        [((x + k) > -width) & ((x + k) < 1 + width) for k in (-1, 0, 1)]
+        for x, width in zip(source.T, margin, strict=True)
+    ]
+    tiled = [
+        source[x & y & z] + shift
+        for shift, (x, y, z) in zip(product((-1, 0, 1), repeat=3), product(*faces), strict=True)
+    ]
     tree = cKDTree(np.concatenate(tiled) @ lattice)
-    candidate = (d > 0) & ~centers
-    dist, _ = tree.query(grid[candidate] @ lattice, distance_upper_bound=probe, workers=-1)
+    points = (np.argwhere(candidate) / shape) @ lattice
+    dist, _ = tree.query(
+        points, distance_upper_bound=probe, workers=1 if len(points) < 4096 else -1
+    )
     occupied[candidate] = np.isfinite(dist)
     return occupied
 
@@ -172,8 +179,7 @@ def pores(
         from mofmotion.graph import bond_graph
         from mofmotion.units import structural_units
 
-        units = structural_units(bond_graph(structure))
-        keep = np.array([units.units[u].kind != "free" for u in units.unit_of])
+        keep = structural_units(bond_graph(structure)).framework
     keep = np.asarray(keep, bool)
     sites = np.flatnonzero(keep)
     lattice = structure.lattice.matrix
@@ -265,12 +271,13 @@ def pore_events(pa: Pores, pb: Pores, overlap: float = 0.05) -> list[PoreEvent]:
     both = np.isin(la, list(ca)) & np.isin(lb, list(cb))
     edges = []
     if both.any():
-        pairs, counts = np.unique(np.stack([la[both], lb[both]], 1), axis=0, return_counts=True)
-        size_a = {k: np.count_nonzero(la == k) for k in ca}
-        size_b = {k: np.count_nonzero(lb == k) for k in cb}
-        for (p, q), n in zip(pairs, counts, strict=True):
+        stride = int(lb[both].max()) + 1
+        keys, counts = np.unique(la[both].astype(np.int64) * stride + lb[both], return_counts=True)
+        size_a, size_b = np.bincount(la[la >= 0]), np.bincount(lb[lb >= 0])
+        for key, n in zip(keys, counts, strict=True):
+            p, q = divmod(int(key), stride)
             if n >= max(_MIN_VOXELS, overlap * min(size_a[p], size_b[q])):
-                edges.append((int(p), int(q)))
+                edges.append((p, q))
 
     nodes = [("a", k) for k in ca] + [("b", k) for k in cb]
     index = {node: i for i, node in enumerate(nodes)}

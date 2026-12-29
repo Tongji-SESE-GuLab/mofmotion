@@ -14,7 +14,9 @@ _KEEP = 6
 _SHIFTS = np.array(list(product((-1, 0, 1), repeat=3)))
 _EYE = np.eye(3, dtype=int)
 _UNIMODULAR = np.array(list(product((-1, 0, 1), repeat=9)), dtype=float).reshape(-1, 3, 3)
-_UNIMODULAR = _UNIMODULAR[np.isclose(np.abs(np.linalg.det(_UNIMODULAR)), 1)]
+_DETS = np.linalg.det(_UNIMODULAR)
+_SETTINGS = {sign: _UNIMODULAR[np.isclose(_DETS, sign)] for sign in (-1, 1)}
+del _DETS, _UNIMODULAR
 
 
 @dataclass
@@ -58,7 +60,7 @@ def _niggli(lattice: np.ndarray):
 def _settings(la: np.ndarray, lb: np.ndarray):
     ra, pa = _niggli(la)
     rb, pb = _niggli(lb)
-    ms = _UNIMODULAR[np.isclose(np.linalg.det(_UNIMODULAR), np.linalg.det(pa) / np.linalg.det(pb))]
+    ms = _SETTINGS[round(np.linalg.det(pa) / np.linalg.det(pb))]
     g = np.linalg.inv(ra) @ ms @ rb
     strain = np.linalg.norm(g @ g.transpose(0, 2, 1) - np.eye(3), axis=(1, 2))
     return strain, np.rint(np.linalg.inv(pa) @ ms @ pb).astype(int)
@@ -113,17 +115,17 @@ def _assign(fa: np.ndarray, fb: np.ndarray, lattice: np.ndarray, cutoff: float):
     images = (wb[None] + _SHIFTS[:, None]).reshape(-1, 3)
     hits = cKDTree(images @ lattice).query_ball_point(wa @ lattice, cutoff)
     i = np.repeat(np.arange(len(fa)), [len(h) for h in hits])
-    k = np.concatenate([np.asarray(h, dtype=int) for h in hits]) if len(i) else empty
     if not len(i):
         return empty, empty, np.zeros(0), np.zeros((0, 3))
+    k = np.fromiter((index for row in hits for index in row), int, count=len(i))
     j, d = k % len(fb), np.linalg.norm((images[k] - wa[i]) @ lattice, axis=1)
     order = np.argsort(d)
-    i, j, k, d = i[order], j[order], k[order], d[order]
-    _, first = np.unique(i * len(fb) + j, return_index=True)
+    _, first = np.unique((i * len(fb) + j)[order], return_index=True)
+    first = order[first]
     i, j, k, d = i[first], j[first], k[first], d[first]
     cost = np.full((len(fa), len(fb)), 10 * cutoff)
     cost[i, j] = d
-    image = np.zeros((len(fa), len(fb)), dtype=int)
+    image = np.zeros((len(fa), len(fb)), dtype=np.uint8)
     image[i, j] = k // len(fb)
     ra, rb = linear_sum_assignment(cost)
     ok = cost[ra, rb] <= cutoff
@@ -182,11 +184,11 @@ def match(a, b, *, free_a=None, free_b=None, cutoff: float = CUTOFF) -> Match:
             sb, frb = _expand(b, free_b, cells[c][1])
             sya, syb = np.array(_symbols(sa)), np.array(_symbols(sb))
             search = _groups(sya, fra, syb, frb, True) or _groups(sya, fra, syb, frb, False)
-            built[c] = (sa, sb, fra, frb, sya, syb, search)
-        sa, sb, *_, search = built[c]
+            built[c] = (sa, sb, fra, frb, sya, syb, search, sa.frac_coords, sb.frac_coords)
+        sa, sb, *_, search, fa, raw_b = built[c]
         ia0, ib0 = min(search, key=lambda g: (len(g[0]), -len(g[1])))
-        la, fa = sa.lattice.matrix, sa.frac_coords
-        fb = sb.frac_coords @ np.linalg.inv(t)
+        la = sa.lattice.matrix
+        fb = raw_b @ np.linalg.inv(t)
         for origin in fa[ia0[0]] - fb[ib0]:
             cost, pa, _, d, target = _pairing(fa, fb + origin, la, search, cutoff)
             drift = (target - fa[pa]).mean(axis=0) if len(pa) else 0
@@ -196,11 +198,10 @@ def match(a, b, *, free_a=None, free_b=None, cutoff: float = CUTOFF) -> Match:
     rivals = [x[0] for x in trials if not _same(x[5], sig)]
     margin = (min(rivals) - cost) / max(len(sig), 1) if rivals else np.inf
 
-    sa, sb, fra, frb, sya, syb, _ = built[c]
-    la, fa = sa.lattice.matrix, sa.frac_coords
+    sa, sb, fra, frb, sya, syb, pairs, fa, _ = built[c]
+    la = sa.lattice.matrix
     fb = fb + origin
     _, pa, pb, d, target = _pairing(fa, fb, la, _groups(sya, fra, syb, frb, False), cutoff)
-    pairs = _groups(sya, fra, syb, frb, True) or _groups(sya, fra, syb, frb, False)
     bound = sum(min(len(ia), len(ib)) for ia, ib in pairs)
     coverage = np.count_nonzero(~fra[pa] & (sya[pa] != "H")) / bound if bound else 0.0
 

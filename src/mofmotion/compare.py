@@ -303,10 +303,8 @@ def compare(
 ) -> Comparison:
     (sa, name_a), (sb, name_b) = _load(a, block, encoding), _load(b, block, encoding)
     mo = motion(sa, sb, cutoff=cutoff)
-    keep_a = np.array([mo.units_a.units[u].kind != "free" for u in mo.units_a.unit_of])
-    keep_b = np.array([mo.units_b.units[u].kind != "free" for u in mo.units_b.unit_of])
-    pa = pores(mo.match.a, probe=probe, spacing=spacing, keep=keep_a)
-    pb = pores(mo.match.b, probe=probe, spacing=spacing, keep=keep_b, shape=pa.shape)
+    pa = pores(mo.match.a, probe=probe, spacing=spacing, keep=mo.units_a.framework)
+    pb = pores(mo.match.b, probe=probe, spacing=spacing, keep=mo.units_b.framework, shape=pa.shape)
     events = pore_events(pa, pb)
     gate = _gate(mo, pa, pb)
     findings = classify(mo, pa, pb, events, gate)

@@ -28,6 +28,10 @@ class StructuralUnits:
     net_dimensions: list[int]
     unit_of: np.ndarray = field(repr=False)
 
+    @property
+    def framework(self) -> np.ndarray:
+        return np.array([self.units[u].kind != "free" for u in self.unit_of], dtype=bool)
+
     def coords(self, u: int) -> np.ndarray:
         unit, structure = self.units[u], self.graph.structure
         return (structure.frac_coords[unit.sites] + unit.shifts) @ structure.lattice.matrix
@@ -106,11 +110,11 @@ def structural_units(graph: BondGraph) -> StructuralUnits:
 
     label, shift, dims = _components(n, [e for e in edges if in_node[e[0]] == in_node[e[1]]])
     net, _, net_dims = _components(n, edges)
-    count = label.max() + 1
-    for u in range(count):
+    frac = structure.frac_coords
+    groups = np.split(np.argsort(label, kind="stable"), np.bincount(label).cumsum()[:-1])
+    for u, members in enumerate(groups):
         if not dims[u]:
-            members = label == u
-            mean = (structure.frac_coords[members] + shift[members]).mean(axis=0)
+            mean = (frac[members] + shift[members]).mean(axis=0)
             shift[members] -= np.floor(mean).astype(int)
 
     partners = defaultdict(set)
@@ -121,8 +125,8 @@ def structural_units(graph: BondGraph) -> StructuralUnits:
             partners[label[j]].add((label[i], tuple(-x for x in t)))
 
     units = []
-    for u in range(count):
-        sites, links = np.flatnonzero(label == u), len(partners[u])
+    for u, sites in enumerate(groups):
+        links = len(partners[u])
         if in_node[sites[0]]:
             kind = "node" if links or dims[u] else "free"
         else:

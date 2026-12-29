@@ -301,10 +301,7 @@ def _bond_changes(m: Match, ua: StructuralUnits):
 def motion(a, b, *, cutoff: float = CUTOFF) -> Motion:
     ua, ub = structural_units(bond_graph(a)), structural_units(bond_graph(b))
 
-    def free(units):
-        return np.array([units.units[u].kind == "free" for u in units.unit_of])
-
-    m = match(a, b, free_a=free(ua), free_b=free(ub), cutoff=cutoff)
+    m = match(a, b, free_a=~ua.framework, free_b=~ub.framework, cutoff=cutoff)
     if len(m.a) != len(a):
         ua = structural_units(bond_graph(m.a))
     if len(m.b) != len(b):

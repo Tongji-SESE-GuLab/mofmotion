@@ -57,7 +57,7 @@ def attribute(mo: Motion, *, probe: float = PROBE, spacing: float = SPACING) -> 
     from mofmotion.units import _KINDS
 
     m, ua = mo.match, mo.units_a
-    keep = np.array([ua.units[u].kind != "free" for u in ua.unit_of])
+    keep = ua.framework
     fa, fb = m.a.frac_coords, m.positions()
     groups: dict[tuple[str, str], list[int]] = {}
     for um in mo.units:
