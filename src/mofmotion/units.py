@@ -57,6 +57,8 @@ class StructuralUnits:
 
 
 def _components(n: int, edges: list[tuple[int, int, np.ndarray]]):
+    if not edges:
+        return np.arange(n), np.zeros((n, 3), dtype=int), [0] * n
     adjacency = defaultdict(list)
     for i, j, image in edges:
         adjacency[i].append((j, image))

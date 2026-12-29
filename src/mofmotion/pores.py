@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections import Counter
+from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from itertools import product
 
@@ -87,7 +87,8 @@ def _images(lattice: np.ndarray, reach: float) -> np.ndarray:
     volume = abs(np.linalg.det(lattice))
     heights = [volume / np.linalg.norm(np.cross(lattice[i - 2], lattice[i - 1])) for i in range(3)]
     n = [int(np.ceil(reach / h)) + 1 for h in heights]
-    return np.array(list(product(*(range(-k, k + 1) for k in n))))
+    shape = tuple(2 * k + 1 for k in n)
+    return np.indices(shape).reshape(3, -1).T - n
 
 
 def _field(frac, lattice, radii, shape):
@@ -115,11 +116,17 @@ def _label(mask: np.ndarray, *, dimensions_only=False):
     labels, n = ndimage.label(mask)
     if not n:
         return (None if dimensions_only else np.full(mask.shape, -1)), []
+    planes = (labels.swapaxes(0, axis) for axis in range(3))
+    if n == 1:
+        # Each joined pair of faces adds one independent period.
+        dimension = sum(int((p[-1] & p[0]).any()) for p in planes)
+        return (None if dimensions_only else np.subtract(labels, 1, dtype=int)), [dimension]
     edges = []
-    for axis in range(3):
-        hi, lo = np.take(labels, -1, axis=axis), np.take(labels, 0, axis=axis)
+    for plane, image in zip(planes, np.eye(3, dtype=int), strict=True):
+        hi, lo = plane[-1], plane[0]
         both = (hi > 0) & (lo > 0)
-        image = np.eye(3, dtype=int)[axis]
+        if not both.any():
+            continue
         # Lexicographic seam order with a scalar key for each pair of labels.
         for key in np.unique(hi[both].astype(np.int64) * (n + 1) + lo[both]):
             p, q = divmod(int(key), n + 1)
@@ -199,20 +206,23 @@ def pores(
         critical = values[lo]
         pld = 2 * float(critical)
         labels, dims = _label(d >= critical)
-        through = np.isin(labels, np.flatnonzero(np.array(dims) > 0)) & (d == critical)
-        voxel = np.argwhere(through)[0]
-        bottleneck = voxel / np.array(shape)
+        through = np.array([*dims, 0], bool)[labels] & (d == critical)
+        bottleneck = np.asarray(np.unravel_index(through.argmax(), shape)) / shape
         window = _window(structure, sites, radii, bottleneck, critical + spacing)
 
     labels, dims = _label(d >= probe)
-    channels = []
-    for c, dim in enumerate(dims):
-        members = labels == c
-        if members.sum() >= _MIN_VOXELS or dim:
-            channels.append(Channel(c, dim, float(members.mean()), 2 * float(d[members].max())))
+    # Label -1 indexes the extra background bin.
+    sizes = np.bincount(labels.ravel() + 1, minlength=len(dims) + 1)[1:]
+    peaks = np.full(len(dims) + 1, -np.inf)
+    np.maximum.at(peaks, labels, d)
+    channels = [
+        Channel(c, dim, int(sizes[c]) / labels.size, 2 * float(peaks[c]))
+        for c, dim in enumerate(dims)
+        if sizes[c] >= _MIN_VOXELS or dim
+    ]
     channels.sort(key=lambda ch: (-ch.dimension, -ch.fraction))
-    through = np.isin(labels, [c.label for c in channels if c.dimension])
-    dimension = max((c.dimension for c in channels), default=0)
+    through = np.array([*dims, 0], bool)[labels]
+    dimension = max(dims, default=0)
     occupied = _occupiable(d, through, lattice, probe)
 
     lining = np.bincount(nearest[(labels >= 0) & (d < probe + spacing)], minlength=len(structure))
@@ -279,28 +289,24 @@ def pore_events(pa: Pores, pb: Pores, overlap: float = 0.05) -> list[PoreEvent]:
             if n >= max(_MIN_VOXELS, overlap * min(size_a[p], size_b[q])):
                 edges.append((p, q))
 
-    nodes = [("a", k) for k in ca] + [("b", k) for k in cb]
-    index = {node: i for i, node in enumerate(nodes)}
-    component, _, _ = _components(
-        len(nodes), [(index["a", p], index["b", q], np.zeros(3, int)) for p, q in edges]
-    )
+    ia = {k: i for i, k in enumerate(ca)}
+    ib = {k: i for i, k in enumerate(cb, len(ca))}
+    zero = np.zeros(3, int)
+    component, _, _ = _components(len(ia) + len(ib), [(ia[p], ib[q], zero) for p, q in edges])
+    groups = defaultdict(lambda: ([], []))
+    for side, index in enumerate((ia, ib)):
+        for label, i in index.items():
+            groups[component[i]][side].append(label)
     events = []
-    for c in range(component.max() + 1 if len(nodes) else 0):
-        members = [nodes[i] for i in np.flatnonzero(component == c)]
-        a = sorted(k for side, k in members if side == "a")
-        b = sorted(k for side, k in members if side == "b")
-        if not b:
-            kind = "closed"
-        elif not a:
-            kind = "opened"
-        elif len(a) == 1 and len(b) == 1:
-            kind = "kept"
+    for a, b in groups.values():
+        a.sort()
+        b.sort()
+        if not a or not b:
+            kind = "opened" if b else "closed"
         elif len(a) == 1:
-            kind = "split"
-        elif len(b) == 1:
-            kind = "merged"
+            kind = "kept" if len(b) == 1 else "split"
         else:
-            kind = "rearranged"
+            kind = "merged" if len(b) == 1 else "rearranged"
         events.append(
             PoreEvent(
                 kind,
